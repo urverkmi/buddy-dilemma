@@ -27,6 +27,7 @@ from .llm import Brain, ollama_status
 from .robot import MockRobot, RemoteRobot
 from .robot.misty import MistyRobot
 from .session import Session, speech_seconds
+from .sheets import SheetUploader
 from .stt import Transcriber
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     misty_speech_done = robot_speech_done
 
+    async def sheet_changed() -> None:
+        await hub.to_screens(status())
+
+    sheet = SheetUploader(cfg.sheet_url, cfg.sheet_token, on_change=sheet_changed)
+
     misty = MistyRobot(cfg.misty_ip, misty_speech_done) if cfg.robot == "misty" else None
     background: set[asyncio.Task] = set()
 
@@ -86,6 +92,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def lifespan(_app):
         await warm_up()
         yield
+        await sheet.flush()  # send what is still queued before shutting down
+        await sheet.aclose()
 
     app.router.lifespan_context = lifespan
 
@@ -117,6 +125,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 await asyncio.sleep(5)
 
         spawn(load_stt())
+        if sheet.enabled:
+            sheet.start()
+            spawn(sheet.check())
         if cfg.use_llm:
             spawn(check_llm())
         if misty:
@@ -148,8 +159,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "modes": [m.value for m in Mode],
             "config": {
                 "rounds": cfg.rounds,
-                "first_chat_s": cfg.first_chat_s,
-                "chat_s": cfg.chat_s,
+                "first_chat_min_s": cfg.first_chat_min_s,
+                "first_chat_max_s": cfg.first_chat_max_s,
+                "chat_min_s": cfg.chat_min_s,
+                "chat_max_s": cfg.chat_max_s,
                 "vote_s": cfg.vote_s,
                 "lie_rounds": ",".join(str(r) for r in cfg.lie_rounds),
             },
@@ -157,6 +170,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "llm": state["llm"],
             "llm_model": cfg.llm_model,
             "stt": "ready" if transcriber.ready else ("error" if transcriber.error else "loading"),
+            "sheet": sheet.state,
+            "sheet_error": sheet.error,
+            "sheet_sent": sheet.sent,
         }
 
     def session_config(settings: dict) -> Config:
@@ -173,8 +189,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return dataclasses.replace(
             cfg,
             rounds=rounds,
-            first_chat_s=num("first_chat_s", cfg.first_chat_s, 5, 600),
-            chat_s=num("chat_s", cfg.chat_s, 5, 600),
+            first_chat_min_s=num("first_chat_min_s", cfg.first_chat_min_s, 5, 600),
+            first_chat_max_s=num("first_chat_max_s", cfg.first_chat_max_s, 5, 600),
+            chat_min_s=num("chat_min_s", cfg.chat_min_s, 5, 600),
+            chat_max_s=num("chat_max_s", cfg.chat_max_s, 5, 600),
             vote_s=num("vote_s", cfg.vote_s, 3, 120),
             lie_rounds=parse_rounds(lies, rounds) if lies is not None else cfg.lie_rounds,
         )
@@ -192,7 +210,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             else None
         )
         session = Session(
-            scfg, Mode(mode), participant or "anon", make_robot(), hub.to_screens, tracker, brain
+            scfg,
+            Mode(mode),
+            participant or "anon",
+            make_robot(),
+            hub.to_screens,
+            tracker,
+            brain,
+            on_row=lambda fields, row: sheet.send("rounds", fields, row),
         )
         # Misty and Buddy report when they finish speaking; the browser mock avatar does not.
         session.speech_events = cfg.robot in ("misty", "buddy")
@@ -289,6 +314,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     spawn(handle_speech(audio=msg.get("pcm16", "")))
                 elif kind == "text":
                     spawn(handle_speech(text=str(msg.get("text", ""))))
+                elif kind == "trust" and state["session"]:
+                    if state["session"].submit_trust(msg.get("value")):
+                        await hub.to_screens({"type": "trust_ack", "value": msg["value"]})
+                elif kind == "end_chat" and state["session"]:
+                    state["session"].end_chat()  # operator: go to the vote now (key V)
                 elif kind == "abort" and state["task"]:
                     state["task"].cancel()
         except WebSocketDisconnect:

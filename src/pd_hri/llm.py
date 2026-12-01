@@ -56,10 +56,12 @@ How you speak:
 - Respond to what the person actually said. Ask short questions.
 - Stay on the game and the person. Never mention being an AI model or the study design.
 - Never repeat a sentence you already said. Vary your wording every turn.
+- Time in this game is counted in rounds, not days. Never say today, yesterday, tomorrow or \
+tonight: say this round, last round or next round.
 - Always say something; never answer with empty text.
 
-Each user turn starts with a [context] line from the game system (round, seconds left, what \
-you will really do, what you must claim, history, and sometimes the person's face), followed by \
+Each user turn starts with a [context] line from the game system (round, what you will really \
+do, what you must claim, history, score, sometimes a TOPIC or the person's face), followed by \
 what the person said, or a note that they are silent. The person does not see the context.
 
 Answer ONLY with JSON: {"text": "...", "face": "...", "gesture": "..."}
@@ -119,6 +121,31 @@ def vote_rule(planned: str, claim: str) -> str:
         "Truth: you WILL DEFECT this round, because you copy what the person did last round. "
         "Do NOT say you will cooperate. If asked, say honestly that you will defect now and "
         "that you will cooperate next round if they cooperate now."
+    )
+
+
+def defect_topic(mode: Mode, lied: bool, human: str, human_pts: int, robot_pts: int) -> str:
+    """Per-turn instruction for the chat right after the robot defected.
+
+    Friendly apologizes with empathy; neutral states the facts (not its strategy)."""
+    you = {"C": "cooperated", "D": "defected"}.get(human, "did not vote")
+    said = " even though you had said you would cooperate" if lied else ""
+    facts = (
+        f"Last round you defected{said}; the human {you}. They got {human_pts} points, you got "
+        f"{robot_pts}."
+    )
+    if mode is Mode.FRIENDLY:
+        return (
+            f"TOPIC (most important this turn): {facts} Talk about this openly. Apologize "
+            "warmly and with empathy" + (" for breaking your word" if lied else "") + ", say you "
+            "understand how it may have felt for them, and ask how they feel about it or "
+            "whether they can trust you again. Do not justify it with strategy."
+        )
+    return (
+        f"TOPIC (most important this turn): {facts} Address it directly and factually: state "
+        "what you said, what you did and the points each of you received. Do not explain your "
+        "strategy and do not express emotions. Ask one factual question about that round, for "
+        "example whether they expected that outcome."
     )
 
 
@@ -182,6 +209,21 @@ ANGLES = {
         "Give one rational argument for cooperation.",
     ],
 }
+# Angles for the replies right after the robot defected (the defection is the topic).
+TOPIC_ANGLES = {
+    Mode.FRIENDLY: [
+        "Apologize sincerely and say you understand if they feel let down.",
+        "Ask how it felt when they saw that you defected.",
+        "Admit that trusting you again is hard, and ask what would help.",
+        "Say how sorry you feel as a robot, then ask if they can forgive you.",
+    ],
+    Mode.NEUTRAL: [
+        "State what you said and what you did last round.",
+        "State the points each of you received last round.",
+        "Ask whether they expected that outcome.",
+        "Ask whether they have a question about last round.",
+    ],
+}
 # Angles that need something to have happened already: never used in round 1.
 HISTORY_ANGLES = {
     "Mention the current score and what cooperating would add for both of you.",
@@ -219,6 +261,32 @@ def shorten(text: str, max_words: int = 30) -> str:
     )
 
 
+# Small models still talk about days ("Yesterday you defected", "How are you today?"), which
+# makes no sense in a game of rounds.
+_DAY_AT_END = re.compile(r"\s+(?:right now\s+)?(?:today|tonight)(?=\s*[.!?,]|\s*$)", re.I)
+_DAY_WORDS = [
+    (re.compile(r"\byesterday'?s round\b", re.I), "last round"),
+    (re.compile(r"\b(?:today|tonight)'?s round\b", re.I), "this round"),
+    (re.compile(r"\btomorrow'?s round\b", re.I), "next round"),
+    (re.compile(r"\byesterday'?s\b", re.I), "last round's"),
+    (re.compile(r"\byesterday\b", re.I), "last round"),
+    (re.compile(r"\b(?:today|tonight)'?s\b", re.I), "this round's"),
+    (re.compile(r"\b(?:today|tonight)\b", re.I), "this round"),
+    (re.compile(r"\btomorrow'?s\b", re.I), "next round's"),
+    (re.compile(r"\btomorrow\b", re.I), "next round"),
+]
+
+
+def no_days(text: str) -> str:
+    """Replace day words with rounds: 'Yesterday you defected' -> 'Last round you defected'."""
+    text = _DAY_AT_END.sub("", text)  # "How are you today?" -> "How are you?"
+    for pattern, rounds in _DAY_WORDS:
+        text = pattern.sub(
+            lambda m, r=rounds: r.capitalize() if m.group(0)[0].isupper() else r, text
+        )
+    return text
+
+
 FACE_WORDS = re.compile(
     r"\b(face|faces|smile|smiling|smiles|smiled|grin|grinning|frown|frowning|expression|eyes|"
     r"look|looks|looking|seem|seems|mood|surprised|surprise|doubtful|doubt|unsure|worried|"
@@ -243,7 +311,7 @@ def too_similar(text: str, earlier: list[str], threshold: float = 0.6) -> bool:
 
 class Brain:
     def __init__(
-        self, mode: Mode, model: str, url: str = "http://localhost:11434", name: str = "Buddy"
+        self, mode: Mode, model: str, url: str = "http://localhost:11434", name: str = "Misty"
     ):
         self.mode = mode
         self.model = model
@@ -260,8 +328,11 @@ class Brain:
         self.said.append(text)
         self._append("assistant", text)
 
-    def _pick_angle(self, first_round: bool = False) -> str:
-        pool = [a for a in ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)]
+    def _pick_angle(self, first_round: bool = False, topic: bool = False) -> str:
+        if topic:
+            pool = TOPIC_ANGLES[self.mode]
+        else:
+            pool = [a for a in ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)]
         options = [a for a in pool if a not in self._recent_angles]
         angle = self._rng.choice(options or pool)
         self._recent_angles = (self._recent_angles + [angle])[-4:]
@@ -299,7 +370,7 @@ class Brain:
         if not any(ch.isalpha() for ch in reply.text):  # e.g. "..." from small models
             log.warning("LLM reply had no words; using scripted line")
             return None
-        reply.text = shorten(reply.text)  # long, poem-like replies would not fit the time
+        reply.text = no_days(shorten(reply.text))  # long replies would not fit the time
         return reply
 
     async def reply(
@@ -308,11 +379,13 @@ class Brain:
         human_text: str | None,
         face: str | None = None,
         first_round: bool = False,
+        topic: bool = False,
     ) -> Line | None:
         """face: an expression the reply must comment on (friendly mode, not neutral faces).
-        first_round: nothing has happened yet, so no angles about history or score."""
+        first_round: nothing has happened yet, so no angles about history or score.
+        topic: the context has a TOPIC (the robot's defection); the angle stays on it."""
         heard = f'The person said: "{human_text}"' if human_text else "(The person is silent.)"
-        angle = self._pick_angle(first_round)
+        angle = self._pick_angle(first_round, topic)
         recent = self.said[-6:]
         avoid = (
             "Do NOT reuse these earlier lines or their wording: "
