@@ -2,7 +2,7 @@
 
 DD2413 Social Robotics (KTH), project and Lab 1.
 
-A participant **talks with a social robot (Misty II or Buddy)** until they are ready to decide.
+A participant **talks with a social robot (Misty II)** until they are ready to decide.
 Then both secretly vote **Cooperate** or **Defect** within 10 seconds, and the screen shows the
 result. This repeats for 8 rounds.
 
